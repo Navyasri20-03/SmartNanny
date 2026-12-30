@@ -1,7 +1,7 @@
 #ifndef HTML_H
 #define HTML_H
 
-const char HTML_PAGE[] PROGMEM = R"rawliteral(
+const char HTML_HEAD[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -9,10 +9,10 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="description" content="Smart Nanny - AI-powered child TV safety monitor dashboard">
 <title>Smart Nanny</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:,">
+)rawliteral";
+
+const char HTML_BODY[] PROGMEM = R"rawliteral(
 </head>
 <body>
 
@@ -56,7 +56,7 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
       <div class="field-group">
         <label for="wifiList">Network</label>
         <div class="input-row">
-          <select id="wifiList"><option>Scanning...</option></select>
+          <select id="wifiList"><option value="">Scanning...</option></select>
           <button id="scanBtn" class="btn-icon" title="Scan">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182m0-4.991v4.99"/>
@@ -513,7 +513,7 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
       <div class="card" style="margin-bottom:16px;">
         <h3 class="card-title">Change Wi-Fi Network</h3>
         <div class="input-row" style="margin-bottom:10px;">
-          <select id="dashWifiList" style="flex:1;"><option>Scanning...</option></select>
+          <select id="dashWifiList" style="flex:1;"><option value="">Scanning...</option></select>
           <button id="dashScanBtn" class="btn-icon" title="Scan">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182m0-4.991v4.99"/></svg>
           </button>
@@ -551,7 +551,28 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
 
 </div>
 
-<script src="/script.js"></script>
+<!-- ================================ -->
+<!-- NO-PASSWORD CONFIRMATION MODAL   -->
+<!-- ================================ -->
+
+<div id="noPwModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="noPwModalTitle">
+  <div class="modal-card">
+    <div class="modal-icon">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/>
+      </svg>
+    </div>
+    <h2 id="noPwModalTitle">No Password Entered</h2>
+    <p id="noPwModalMsg" class="modal-desc"></p>
+    <div class="modal-actions">
+      <button id="noPwCancelBtn" type="button" class="btn-secondary">Enter Password</button>
+      <button id="noPwConfirmBtn" type="button" class="btn-primary">Connect Anyway</button>
+    </div>
+  </div>
+</div>
+)rawliteral";
+
+const char HTML_TAIL[] PROGMEM = R"rawliteral(
 </body>
 </html>
 )rawliteral";

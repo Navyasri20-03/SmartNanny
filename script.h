@@ -22,14 +22,20 @@ const char SCRIPT_PAGE[] PROGMEM = R"rawliteral(
 // Constants & State
 //===========================
 
-const UPDATE_INTERVAL    = 1500;   // Dashboard refresh ms
-const RETRY_DELAY        = 4000;   // Reconnect delay after loss ms
+const UPDATE_INTERVAL    = 2500;   // Dashboard refresh ms
+const RETRY_DELAY        = 2500;   // Reconnect delay after loss ms
+const API_TIMEOUT_MS     = 6000;   // Request timeout ms
 const DISTANCE_MAX_RANGE = 400;    // cm — for gauge bar scaling
 const WARNING_LIMIT      = 3;      // Must match firmware WARNING_LIMIT
 
-let refreshTimer = null;
-let setupMode    = false;
-let lostConn     = false;
+let refreshTimer       = null;
+let dashboardActive    = false;
+let dashboardInFlight  = false;
+let dashboardFailCount = 0;
+let scanPollTimers     = { setup: null, dash: null };
+let currentWifiSsid    = '';
+let setupMode          = false;
+let lostConn           = false;
 
 // Bluetooth state
 let btDevice    = null;
@@ -108,23 +114,42 @@ function toast(message, type = 'success') {
 // HTTP API Helper
 //===========================
 
-async function api(url, method = 'GET', body = null) {
+async function api(url, method = 'GET', body = null, retryOnNetErr = (method === 'GET')) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
   const options = {
     method,
-    headers: { 'Content-Type': 'application/json' }
+    signal: controller.signal
   };
-  if (body !== null) options.body = JSON.stringify(body);
+  if (body !== null) {
+    options.headers = { 'Content-Type': 'application/json' };
+    options.body = JSON.stringify(body);
+  }
 
-  const response = await fetch(url, options);
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return response.json();
+  try {
+    const response = await fetch(url, options);
+    clearTimeout(timer);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.json();
+  } catch (e) {
+    clearTimeout(timer);
+    if (retryOnNetErr && (!e.message || !e.message.startsWith('HTTP '))) {
+      await new Promise(r => setTimeout(r, 150));
+      return api(url, method, body, false);
+    }
+    throw e;
+  }
 }
 
 //===========================
 // Initialization
 //===========================
 
-window.onload = initialize;
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', initialize);
+} else {
+  initialize();
+}
 
 async function initialize() {
   console.log('[SmartNanny] Initializing...');
@@ -132,14 +157,28 @@ async function initialize() {
     const status = await api('/api/status');
     console.log('[SmartNanny] Status:', status);
 
-    if (status.setup) {
+    currentWifiSsid = status.ssid || '';
+    if (status.device && $('deviceName')) {
+      $('deviceName').value = status.device;
+    }
+    const offlineBtn = $('offlineBtn');
+    if (offlineBtn) {
+      offlineBtn.innerText = status.connected ? 'Continue to Dashboard' : 'Continue Offline';
+    }
+
+    if (!status.connected) {
+      // ESP32 is in AP mode -> always load Wi-Fi setup page
       setupMode = true;
+      stopDashboard();
       hide('loadingPage');
+      hide('dashboardPage');
       show('setupPage');
-      scanNetworks();
+      scanNetworks(false);
     } else {
+      // Saved Wi-Fi is connected -> open directly to dashboard
       setupMode = false;
       hide('loadingPage');
+      hide('setupPage');
       show('dashboardPage');
       await loadSettings();
       startDashboard();
@@ -157,24 +196,50 @@ async function initialize() {
 //===========================
 
 function startDashboard() {
+  stopDashboard();
+  dashboardActive = true;
+  dashboardFailCount = 0;
   updateDashboard();
-  refreshTimer = setInterval(updateDashboard, UPDATE_INTERVAL);
+  dashScanNetworks(false, true);
 }
 
 function stopDashboard() {
+  dashboardActive = false;
   if (refreshTimer) {
-    clearInterval(refreshTimer);
+    clearTimeout(refreshTimer);
     refreshTimer = null;
   }
 }
+
+function scheduleNextDashboardPoll() {
+  if (!dashboardActive) return;
+  if (refreshTimer) clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => {
+    if (dashboardActive && !document.hidden) {
+      updateDashboard();
+    } else if (dashboardActive) {
+      scheduleNextDashboardPoll();
+    }
+  }, UPDATE_INTERVAL);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && dashboardActive && !dashboardInFlight) {
+    if (refreshTimer) clearTimeout(refreshTimer);
+    updateDashboard();
+  }
+});
 
 //===========================
 // Update Dashboard
 //===========================
 
 async function updateDashboard() {
+  if (dashboardInFlight) return;
+  dashboardInFlight = true;
   try {
     const data = await api('/api/dashboard');
+    dashboardFailCount = 0;
     lostConn = false;
 
     // --- Distance ---
@@ -298,7 +363,8 @@ async function updateDashboard() {
     updateLogs(data.logs || []);
 
   } catch (e) {
-    if (!lostConn) {
+    dashboardFailCount++;
+    if (dashboardFailCount >= 2 && !lostConn) {
       lostConn = true;
       console.error('[SmartNanny] Dashboard update failed:', e);
       toast('Connection lost — retrying...', 'error');
@@ -309,7 +375,10 @@ async function updateDashboard() {
       const chipText = $('chipText');
       if (chipText) chipText.innerText = 'Offline';
     }
-    // Keep retrying via setInterval — don't stop
+    // Keep retrying via chained setTimeout — don't stack overlapping requests
+  } finally {
+    dashboardInFlight = false;
+    scheduleNextDashboardPoll();
   }
 }
 
@@ -514,59 +583,49 @@ async function saveSettings() {
 // WiFi Setup
 //===========================
 
-async function scanNetworks() {
+async function fetchAndRenderNetworks(opts) {
+  const { key, listId, btnId, forceRefresh = false, cachedOnly = false, preselect = '', shouldContinue = () => true, toastDone = false } = opts;
+  if (scanPollTimers[key]) {
+    clearTimeout(scanPollTimers[key]);
+    scanPollTimers[key] = null;
+  }
+  const btn = $(btnId);
+  if (btn && (forceRefresh || toastDone)) btn.style.opacity = '0.5';
   try {
-    const result = await api('/api/networks');
-    const list   = $('wifiList');
+    const url    = forceRefresh
+      ? '/api/networks?refresh=1'
+      : (cachedOnly ? '/api/networks?cached=1' : '/api/networks');
+    const result = await api(url);
+    const list   = $(listId);
     if (!list) return;
+    const prevSelected = list.value;
     list.innerHTML = '';
+
     if (!result.networks || result.networks.length === 0) {
-      list.innerHTML = '<option>No networks found</option>';
-      return;
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.text  = result.scanning ? 'Scanning...' : 'No networks found';
+      list.appendChild(opt);
+    } else {
+      result.networks.forEach(ssid => {
+        const opt = document.createElement('option');
+        opt.value = ssid; opt.text = ssid;
+        list.appendChild(opt);
+      });
+      if (prevSelected && result.networks.includes(prevSelected)) {
+        list.value = prevSelected;
+      } else if (preselect && result.networks.includes(preselect)) {
+        list.value = preselect;
+      }
     }
-    result.networks.forEach(ssid => {
-      const opt = document.createElement('option');
-      opt.value = ssid; opt.text = ssid;
-      list.appendChild(opt);
-    });
-  } catch (e) {
-    toast('Wi-Fi scan failed', 'error');
-  }
-}
 
-async function saveWifi() {
-  const ssid = $('wifiList') ? $('wifiList').value : '';
-  const pw   = $('wifiPassword') ? $('wifiPassword').value : '';
-  const name = $('deviceName')   ? $('deviceName').value   : 'Smart Nanny';
-
-  if (!ssid) { toast('Please select a network', 'error'); return; }
-
-  try {
-    await api('/api/wifi', 'POST', { ssid, password: pw, device: name });
-    toast('Wi-Fi saved! Rebooting...', 'success');
-  } catch (e) {
-    toast('Cannot save Wi-Fi', 'error');
-  }
-}
-
-//===========================
-// Dashboard Wi-Fi
-//===========================
-
-async function dashScanNetworks() {
-  const btn = $('dashScanBtn');
-  if (btn) btn.style.opacity = '0.5';
-  try {
-    const result = await api('/api/networks');
-    const list   = $('dashWifiList');
-    if (!list) return;
-    list.innerHTML = '';
-    result.networks.forEach(ssid => {
-      const opt = document.createElement('option');
-      opt.value = ssid; opt.text = ssid;
-      list.appendChild(opt);
-    });
-    toast('Scan complete', 'info');
+    if (result.scanning && shouldContinue()) {
+      scanPollTimers[key] = setTimeout(() => {
+        fetchAndRenderNetworks({ ...opts, forceRefresh: false });
+      }, 1000);
+    } else if (!result.scanning && toastDone) {
+      toast('Scan complete', 'info');
+    }
   } catch (e) {
     toast('Wi-Fi scan failed', 'error');
   } finally {
@@ -574,14 +633,117 @@ async function dashScanNetworks() {
   }
 }
 
+function scanNetworks(forceRefresh = false) {
+  return fetchAndRenderNetworks({
+    key: 'setup',
+    listId: 'wifiList',
+    btnId: 'scanBtn',
+    forceRefresh,
+    preselect: currentWifiSsid,
+    shouldContinue: () => setupMode,
+    toastDone: false
+  });
+}
+
+function showNoPasswordConfirm(ssid) {
+  return new Promise((resolve) => {
+    const modal   = $('noPwModal');
+    const msg     = $('noPwModalMsg');
+    const cancel  = $('noPwCancelBtn');
+    const confirm = $('noPwConfirmBtn');
+    if (!modal || !cancel || !confirm) {
+      resolve(window.confirm(`No password entered for "${ssid}". Connect without a password?`));
+      return;
+    }
+
+    if (msg) {
+      msg.textContent = `No Wi-Fi password was entered for "${ssid}". Do you want to connect without a password, or go back and enter one?`;
+    }
+
+    const cleanup = (result) => {
+      modal.classList.add('hidden');
+      cancel.removeEventListener('click', onCancel);
+      confirm.removeEventListener('click', onConfirm);
+      modal.removeEventListener('click', onBackdrop);
+      document.removeEventListener('keydown', onKey);
+      if (!result) {
+        const pwEl = $('wifiPassword');
+        if (pwEl) pwEl.focus();
+      }
+      resolve(result);
+    };
+
+    const onCancel   = () => cleanup(false);
+    const onConfirm  = () => cleanup(true);
+    const onBackdrop = (e) => { if (e.target === modal) cleanup(false); };
+    const onKey      = (e) => { if (e.key === 'Escape') cleanup(false); };
+
+    cancel.addEventListener('click', onCancel);
+    confirm.addEventListener('click', onConfirm);
+    modal.addEventListener('click', onBackdrop);
+    document.addEventListener('keydown', onKey);
+
+    modal.classList.remove('hidden');
+    cancel.focus();
+  });
+}
+
+async function saveWifi() {
+  const ssid = $('wifiList')     ? $('wifiList').value     : '';
+  const pw   = $('wifiPassword') ? $('wifiPassword').value : '';
+  const name = $('deviceName')   ? $('deviceName').value   : 'Smart Nanny';
+
+  if (!ssid) { toast('Please select a network', 'error'); return; }
+
+  if (!pw) {
+    const proceed = await showNoPasswordConfirm(ssid);
+    if (!proceed) return;
+  }
+
+  const btn = $('connectBtn');
+  if (btn) btn.disabled = true;
+  try {
+    await api('/api/wifi', 'POST', { ssid, password: pw, device: name });
+    toast('Wi-Fi saved! Restarting and connecting to ' + ssid + '...', 'success');
+    setTimeout(() => { if (btn) btn.disabled = false; }, 5000);
+  } catch (e) {
+    toast('Cannot save Wi-Fi', 'error');
+    if (btn) btn.disabled = false;
+  }
+}
+
+//===========================
+// Dashboard Wi-Fi
+//===========================
+
+function dashScanNetworks(forceRefresh = false, cachedOnly = false) {
+  return fetchAndRenderNetworks({
+    key: 'dash',
+    listId: 'dashWifiList',
+    btnId: 'dashScanBtn',
+    forceRefresh,
+    cachedOnly,
+    shouldContinue: () => !setupMode,
+    toastDone: forceRefresh
+  });
+}
+
 async function dashConnectWifi() {
+  const btn = $('dashConnectBtn');
   try {
     const ssid = $('dashWifiList').value;
     const pw   = $('dashWifiPassword').value;
-    await api('/api/wifi', 'POST', { ssid, password: pw, device: 'Smart Nanny' });
-    toast('Connecting to ' + ssid + '...', 'info');
+    if (!ssid) { toast('Please select a network', 'error'); return; }
+
+    if (btn) { btn.disabled = true; btn.innerText = 'Saving...'; }
+    await api('/api/wifi', 'POST', { ssid, password: pw });
+    toast('Wi-Fi saved! Restarting and connecting to ' + ssid + '...', 'success');
+    setTimeout(() => {
+      if (btn) { btn.disabled = false; btn.innerText = 'Connect to Network'; }
+    }, 5000);
   } catch (e) {
     toast('Cannot save Wi-Fi', 'error');
+    if (btn) { btn.disabled = false; btn.innerText = 'Connect to Network'; }
   }
 }
 
@@ -750,9 +912,10 @@ if (volSlider) {
 //===========================
 
 // Setup page
-const scanBtn    = $('scanBtn');    if (scanBtn)    scanBtn.onclick    = scanNetworks;
+const scanBtn    = $('scanBtn');    if (scanBtn)    scanBtn.onclick    = () => scanNetworks(true);
 const connectBtn = $('connectBtn'); if (connectBtn) connectBtn.onclick = saveWifi;
 const offlineBtn = $('offlineBtn'); if (offlineBtn) offlineBtn.onclick = async () => {
+  if (scanPollTimers.setup) { clearTimeout(scanPollTimers.setup); scanPollTimers.setup = null; }
   setupMode = false;
   hide('setupPage');
   show('dashboardPage');
@@ -772,7 +935,7 @@ const testSpeakerBtn  = $('testSpeakerBtn'); if (testSpeakerBtn)  testSpeakerBtn
 const testSpeakerBtn2 = $('testSpeakerBtn2'); if (testSpeakerBtn2) testSpeakerBtn2.onclick = testSpeaker;
 const testBuzzerBtn   = $('testBuzzerBtn');   if (testBuzzerBtn)   testBuzzerBtn.onclick   = testBuzzer;
 
-const dashScanBtn    = $('dashScanBtn');    if (dashScanBtn)    dashScanBtn.onclick    = dashScanNetworks;
+const dashScanBtn    = $('dashScanBtn');    if (dashScanBtn)    dashScanBtn.onclick    = () => dashScanNetworks(true);
 const dashConnectBtn = $('dashConnectBtn'); if (dashConnectBtn) dashConnectBtn.onclick = dashConnectWifi;
 
 const setCustomSleepBtn = $('setCustomSleepBtn');

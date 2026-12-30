@@ -63,7 +63,7 @@
 // WIFI
 //========================
 
-#define WIFI_TIMEOUT 15000  // ms
+#define WIFI_TIMEOUT 8000   // ms (5-10s before starting AP mode)
 
 //========================
 // WEB SERVER

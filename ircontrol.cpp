@@ -62,96 +62,110 @@ void IRController::powerToggle()
         return;
     }
 
-    Serial.print("[IR] Sending specific code 0x");
-    Serial.print((uint32_t)powerCode, HEX);
-    Serial.print(" x");
-    Serial.print(repeatCount);
-    Serial.println(" times");
+    uint16_t repeats = (repeatCount > 0) ? repeatCount : 1;
 
-    for (uint8_t i = 0; i < repeatCount; i++)
+    if (protocol == 6)
     {
-        irsend.sendNEC(powerCode, 32);
+        Serial.print("[IR] Sending Xiaomi 20-bit code 0x");
+        Serial.print((uint32_t)powerCode, HEX);
+        Serial.print(" x");
+        Serial.print(repeats);
+        Serial.println(" times");
+        sendXiaomi20((uint32_t)powerCode, 36, repeats);
+    }
+    else
+    {
+        Serial.print("[IR] Sending specific code 0x");
+        Serial.print((uint32_t)powerCode, HEX);
+        Serial.print(" x");
+        Serial.print(repeats);
+        Serial.println(" times");
 
-        delay(110); // Standard inter-frame gap for IR
+        for (uint16_t i = 0; i < repeats; i++)
+        {
+            irsend.sendNEC(powerCode, bits);
+
+            delay(110); // Standard inter-frame gap for IR
+        }
     }
 
     Serial.println("[IR] Send complete.");
 }
 
 // ==================================================================
-// IR Code table
-// protocol: 1=NEC, 2=Sony SIRC, 3=Samsung, 4=LG, 5=Panasonic
-// isProjector: true → two-step confirm sequence is sent (2 s gap)
-// Verified against IRremoteESP8266 + LIRC community databases
+// Xiaomi 20-bit IR protocol (RC-MM variant, verified working)
+// protocol: 1=NEC, 2=Sony SIRC, 3=Samsung, 4=LG, 5=Panasonic, 6=Xiaomi 20-bit
+// IRP: {36k,290,msb}<2,-2|2,-3|2,-4|2,-5>(1000u,-2,D:8,F:8,C:4,2,^30m)*
+// D=0x3C, F=0xCC, C=(0x3^0xC^0xC^0xC)=0xF => 0x3CCCF
 // ==================================================================
-const uint32_t universalCodes[] = {
-    0xFE0110EF, // Xiaomi TV 1
-    0xFD0210EF, // Xiaomi TV 2
-    0xFE01CC33, // Xiaomi/Realme (FE01)
-    0x8686CC33, // Xiaomi/Realme (8686)
-};
+static const uint32_t XIAOMI_POWER_CODE = 0x3CCCF;
+static const uint16_t XIAOMI_FREQ_KHZ   = 36;
+
+void IRController::sendXiaomi20(uint32_t code,
+                                uint16_t freqKHz,
+                                uint16_t repeats)
+{
+    uint16_t raw[23];
+    uint16_t idx = 0;
+
+    raw[idx++] = 1000; // Header mark (1000 us)
+    raw[idx++] = 580;  // Header space (2 * 290 us)
+
+    for (int shift = 18; shift >= 0; shift -= 2)
+    {
+        uint8_t pair = (code >> shift) & 0x03;
+        raw[idx++] = 580;                          // Mark: 2 * 290 us
+        raw[idx++] = (uint16_t)((2 + pair) * 290); // Space: 00=580, 01=870, 10=1160, 11=1450
+    }
+
+    raw[idx++] = 580; // Footer mark (2 * 290 us)
+
+    for (uint16_t r = 0; r < repeats; r++)
+    {
+        irsend.sendRaw(raw, idx, freqKHz);
+        if (r + 1 < repeats)
+        {
+            delay(11); // ~19 ms active + 11 ms gap = ~30 ms period (^30m)
+        }
+    }
+}
 
 // ------------------------------------------------------------------
-// Universal TV + Projector power sequence
-//
-// TV      --> sent repeatCount times with 80 ms gap between frames.
-// Projector --> sent 3 times, then a 2000 ms cooling-lock delay,
-//              then sent 3 more times to confirm shutdown
-//              (most projectors require a second press to confirm OFF)
+// Universal power sequence — sends verified Xiaomi 20-bit 0x3CCCF at 36 kHz.
+// Sending a single carrier avoids double-toggling the TV back ON.
 // ------------------------------------------------------------------
 void IRController::sendUniversalPowerSequence()
 {
-    int numCodes = sizeof(universalCodes) / sizeof(universalCodes[0]);
+    uint16_t repeats = (repeatCount > 0) ? repeatCount : 1;
 
-    Serial.print("[IR] Universal sequence: ");
-    Serial.print(numCodes);
-    Serial.println(" entries");
+    Serial.print("[IR] Xiaomi 20-bit power sequence: 0x");
+    Serial.print(XIAOMI_POWER_CODE, HEX);
+    Serial.print(" @ ");
+    Serial.print(XIAOMI_FREQ_KHZ);
+    Serial.print(" kHz x");
+    Serial.println(repeats);
 
-    for (int i = 0; i < numCodes; i++)
-    {
-        uint32_t code = universalCodes[i];
-
-        Serial.print("[IR] > 0x");
-        Serial.println(code, HEX);
-
-        for (uint8_t r = 0; r < repeatCount; r++)
-        {
-            irsend.sendNEC(code, 32);
-            delay(80);
-        }
-
-        delay(120); // gap before next TV code
-    }
+    sendXiaomi20(XIAOMI_POWER_CODE, XIAOMI_FREQ_KHZ, repeats);
 
     Serial.println("[IR] Universal sequence complete.");
 }
 
 // ------------------------------------------------------------------
-// Fast TV-only OFF sequence — no projectors, no blocking delays.
-// Used by the child-detection path to keep the device responsive.
-// Sends each TV brand code 3 times with minimal gaps (~3s total).
+// Fast TV-only OFF sequence used by the child-detection path.
+// Sends verified Xiaomi 20-bit 0x3CCCF at 36 kHz (~150 ms for 5 repeats).
 // ------------------------------------------------------------------
 void IRController::sendTVOffSequence()
 {
-    int numCodes = sizeof(universalCodes) / sizeof(universalCodes[0]);
+    uint16_t repeats = (repeatCount > 0) ? repeatCount : 1;
 
-    Serial.println("[IR] Fast TV-off sequence started.");
+    Serial.print("[IR] Fast TV-off (Xiaomi 20-bit): 0x");
+    Serial.print(XIAOMI_POWER_CODE, HEX);
+    Serial.print(" @ ");
+    Serial.print(XIAOMI_FREQ_KHZ);
+    Serial.print(" kHz x");
+    Serial.println(repeats);
 
-    for (int i = 0; i < numCodes; i++)
-    {
-        uint32_t code = universalCodes[i];
-
-        Serial.print("[IR] >> 0x");
-        Serial.println(code, HEX);
-
-        for (uint8_t r = 0; r < 3; r++)
-        {
-            irsend.sendNEC(code, 32);
-            delay(80);
-        }
-
-        delay(50); // Short gap between brands — keeps total time ~3s
-    }
+    sendXiaomi20(XIAOMI_POWER_CODE, XIAOMI_FREQ_KHZ, repeats);
 
     Serial.println("[IR] Fast TV-off sequence complete.");
 }

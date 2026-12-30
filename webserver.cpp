@@ -1,5 +1,6 @@
 #include "webserver.h"
 
+#include <new>
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include <WiFi.h>
@@ -28,8 +29,16 @@
 
 WebServerManager webServer;
 
-bool          WebServerManager::_sPendingRestart = false;
-unsigned long WebServerManager::_sRestartTime    = 0;
+bool              WebServerManager::_sPendingRestart = false;
+unsigned long     WebServerManager::_sRestartTime    = 0;
+SemaphoreHandle_t WebServerManager::_sScanMutex      = nullptr;
+String            WebServerManager::_sCachedNetworks[WebServerManager::MAX_CACHED_NETWORKS];
+size_t            WebServerManager::_sCachedCount    = 0;
+unsigned long     WebServerManager::_sLastScanTime   = 0;
+bool              WebServerManager::_sScanInProgress = false;
+std::atomic<bool> WebServerManager::_sPendingIrTest{false};
+std::atomic<bool> WebServerManager::_sBuzzerTesting{false};
+unsigned long     WebServerManager::_sBuzzerStopTime = 0;
 
 //============================================================
 // Constructor
@@ -45,6 +54,11 @@ WebServerManager::WebServerManager() : _server(nullptr) {}
 
 void WebServerManager::begin()
 {
+    if (_sScanMutex == nullptr)
+    {
+        _sScanMutex = xSemaphoreCreateMutex();
+    }
+
     httpd_ssl_config_t conf = HTTPD_SSL_CONFIG_DEFAULT();
 
     conf.servercert = (const uint8_t *)SERVER_CERT;
@@ -52,10 +66,17 @@ void WebServerManager::begin()
     conf.prvtkey_pem = (const uint8_t *)SERVER_KEY;
     conf.prvtkey_len = strlen(SERVER_KEY) + 1;
 
-    // Increase stack for JSON serialization inside handlers
-    conf.httpd.stack_size       = 12288;
-    conf.httpd.max_uri_handlers = 30;
-    conf.httpd.max_open_sockets = 4;
+    // Multi-device responsiveness & ESP32 mbedTLS memory safety:
+    // Each TLS socket uses ~38-40KB DRAM; capping max_open_sockets=2 + Connection: close
+    // prevents -0x7F00 (MBEDTLS_ERR_SSL_ALLOC_FAILED) across concurrent devices.
+    conf.httpd.stack_size        = 12288;
+    conf.httpd.max_uri_handlers  = 30;
+    conf.httpd.max_open_sockets  = 2;
+    conf.httpd.backlog_conn      = 8;
+    conf.httpd.lru_purge_enable  = true;
+    conf.httpd.recv_wait_timeout = 2;
+    conf.httpd.send_wait_timeout = 2;
+    conf.tls_handshake_timeout_ms = 2500;
 
     esp_err_t ret = httpd_ssl_start(&_server, &conf);
     if (ret != ESP_OK)
@@ -67,7 +88,8 @@ void WebServerManager::begin()
     registerHandlers(_server);
 
     Serial.println("[Web] HTTPS Server started on port 443.");
-    Serial.printf("[Web] Open: https://%s/ (by IP)\n", WiFi.localIP().toString().c_str());
+    Serial.printf("[Web] Free heap: %u bytes\n", ESP.getFreeHeap());
+    Serial.printf("[Web] Open: https://%s/ (by IP)\n", wifiManager.getIP().toString().c_str());
     Serial.println("[Web] Open: https://smartnanny.local/ (works on any network via mDNS)");
 }
 
@@ -77,9 +99,26 @@ void WebServerManager::begin()
 
 void WebServerManager::loop()
 {
-    if (_sPendingRestart && millis() > _sRestartTime)
+    if (_sPendingRestart && (long)(millis() - _sRestartTime) >= 0)
     {
         ESP.restart();
+    }
+
+    if (_sBuzzerTesting.load() && (long)(millis() - _sBuzzerStopTime) >= 0)
+    {
+        _sBuzzerTesting.store(false);
+        buzzerStop();
+    }
+
+    if (_sPendingIrTest.exchange(false))
+    {
+        irController.powerToggle();
+    }
+
+    if (_sScanInProgress && _sScanMutex && xSemaphoreTake(_sScanMutex, 0) == pdTRUE)
+    {
+        collectScanResultsLocked();
+        xSemaphoreGive(_sScanMutex);
     }
 }
 
@@ -97,6 +136,7 @@ void WebServerManager::registerHandlers(httpd_handle_t srv)
     REG("/",                   HTTP_GET,  handleRoot)
     REG("/style.css",          HTTP_GET,  handleCSS)
     REG("/script.js",          HTTP_GET,  handleJS)
+    REG("/favicon.ico",        HTTP_GET,  handleFavicon)
     REG("/health",             HTTP_GET,  handleHealth)
 
     // API — GET
@@ -133,9 +173,22 @@ String WebServerManager::readBody(httpd_req_t *req)
     int len = req->content_len;
     if (len <= 0 || len > 4096) return "{}";
 
-    char *buf = new char[len + 1];
-    int received = httpd_req_recv(req, buf, len);
-    buf[received > 0 ? received : 0] = '\0';
+    char *buf = new (std::nothrow) char[len + 1];
+    if (!buf) return "{}";
+
+    int total = 0;
+    int timeouts = 0;
+    while (total < len)
+    {
+        int received = httpd_req_recv(req, buf + total, len - total);
+        if (received <= 0)
+        {
+            if (received == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts <= 2) continue;
+            break;
+        }
+        total += received;
+    }
+    buf[total] = '\0';
     String result(buf);
     delete[] buf;
     return result;
@@ -146,8 +199,89 @@ esp_err_t WebServerManager::sendJson(httpd_req_t *req, const String &json)
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
-    httpd_resp_sendstr(req, json.c_str());
+    httpd_resp_set_hdr(req, "Connection", "close");
+    return httpd_resp_sendstr(req, json.c_str()) == ESP_OK ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t WebServerManager::sendChunkedStr(httpd_req_t *req, const char *str)
+{
+    if (!str) return ESP_OK;
+    size_t len = strlen(str);
+    size_t offset = 0;
+    const size_t CHUNK_SIZE = 4096;
+    while (offset < len)
+    {
+        size_t toSend = len - offset;
+        if (toSend > CHUNK_SIZE) toSend = CHUNK_SIZE;
+        esp_err_t err = httpd_resp_send_chunk(req, str + offset, toSend);
+        if (err != ESP_OK) return err;
+        offset += toSend;
+    }
     return ESP_OK;
+}
+
+void WebServerManager::collectScanResultsLocked()
+{
+    int16_t status = WiFi.scanComplete();
+    if (status == WIFI_SCAN_RUNNING)
+    {
+        _sScanInProgress = true;
+        return;
+    }
+
+    if (status >= 0)
+    {
+        int indices[32];
+        int n = (status > 32) ? 32 : status;
+        for (int i = 0; i < n; i++) indices[i] = i;
+
+        for (int i = 0; i < n - 1; i++)
+        {
+            for (int j = i + 1; j < n; j++)
+            {
+                if (WiFi.RSSI(indices[j]) > WiFi.RSSI(indices[i]))
+                {
+                    int tmp = indices[i];
+                    indices[i] = indices[j];
+                    indices[j] = tmp;
+                }
+            }
+        }
+
+        _sCachedCount = 0;
+        for (int i = 0; i < n && _sCachedCount < MAX_CACHED_NETWORKS; i++)
+        {
+            String s = WiFi.SSID(indices[i]);
+            if (s.length() == 0) continue;
+            bool dup = false;
+            for (size_t k = 0; k < _sCachedCount; k++)
+            {
+                if (_sCachedNetworks[k] == s)
+                {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup)
+            {
+                _sCachedNetworks[_sCachedCount++] = s;
+            }
+        }
+
+        WiFi.scanDelete();
+        _sLastScanTime = millis();
+        _sScanInProgress = false;
+
+        // If in AP-only mode, turn STA back off after scan to free memory
+        if (wifiManager.isAPMode() && !wifiManager.isConnected() && !wifiManager.isConnecting())
+        {
+            WiFi.enableSTA(false);
+        }
+    }
+    else
+    {
+        _sScanInProgress = false;
+    }
 }
 
 //============================================================
@@ -157,26 +291,55 @@ esp_err_t WebServerManager::sendJson(httpd_req_t *req, const String &json)
 esp_err_t WebServerManager::handleRoot(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html");
-    httpd_resp_sendstr(req, HTML_PAGE);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Connection", "close");
+
+    // Stream self-contained HTML + CSS + JS over 1 socket to avoid parallel TLS bursts
+    if (sendChunkedStr(req, HTML_HEAD) != ESP_OK)               return ESP_FAIL;
+    if (httpd_resp_sendstr_chunk(req, "\n<style>\n") != ESP_OK) return ESP_FAIL;
+    if (sendChunkedStr(req, STYLE_PAGE) != ESP_OK)              return ESP_FAIL;
+    if (httpd_resp_sendstr_chunk(req, "\n</style>\n") != ESP_OK)return ESP_FAIL;
+    if (sendChunkedStr(req, HTML_BODY) != ESP_OK)               return ESP_FAIL;
+    if (httpd_resp_sendstr_chunk(req, "\n<script>\n") != ESP_OK)return ESP_FAIL;
+    if (sendChunkedStr(req, SCRIPT_PAGE) != ESP_OK)             return ESP_FAIL;
+    if (httpd_resp_sendstr_chunk(req, "\n</script>\n") != ESP_OK)return ESP_FAIL;
+    if (sendChunkedStr(req, HTML_TAIL) != ESP_OK)               return ESP_FAIL;
+
+    if (httpd_resp_send_chunk(req, nullptr, 0) != ESP_OK)       return ESP_FAIL;
     return ESP_OK;
 }
 
 esp_err_t WebServerManager::handleCSS(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/css");
-    httpd_resp_sendstr(req, STYLE_PAGE);
+    httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=3600");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    if (sendChunkedStr(req, STYLE_PAGE) != ESP_OK)        return ESP_FAIL;
+    if (httpd_resp_send_chunk(req, nullptr, 0) != ESP_OK) return ESP_FAIL;
     return ESP_OK;
 }
 
 esp_err_t WebServerManager::handleJS(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "application/javascript");
-    httpd_resp_sendstr(req, SCRIPT_PAGE);
+    httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=3600");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    if (sendChunkedStr(req, SCRIPT_PAGE) != ESP_OK)       return ESP_FAIL;
+    if (httpd_resp_send_chunk(req, nullptr, 0) != ESP_OK) return ESP_FAIL;
+    return ESP_OK;
+}
+
+esp_err_t WebServerManager::handleFavicon(httpd_req_t *req)
+{
+    httpd_resp_set_status(req, HTTPD_204);
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_resp_send(req, nullptr, 0);
     return ESP_OK;
 }
 
 esp_err_t WebServerManager::handleHealth(httpd_req_t *req)
 {
+    httpd_resp_set_hdr(req, "Connection", "close");
     httpd_resp_sendstr(req, "OK");
     return ESP_OK;
 }
@@ -184,6 +347,7 @@ esp_err_t WebServerManager::handleHealth(httpd_req_t *req)
 esp_err_t WebServerManager::handleNotFound(httpd_req_t *req, httpd_err_code_t /*err*/)
 {
     httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Connection", "close");
     httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "{\"error\":\"Not Found\"}");
     return ESP_FAIL;
 }
@@ -194,10 +358,15 @@ esp_err_t WebServerManager::handleNotFound(httpd_req_t *req, httpd_err_code_t /*
 
 esp_err_t WebServerManager::handleStatus(httpd_req_t *req)
 {
-    StaticJsonDocument<256> doc;
-    doc["setup"]     = !wifiManager.isConfigured();
-    doc["connected"] = wifiManager.isConnected();
-    doc["version"]   = PROJECT_VERSION;
+    StaticJsonDocument<384> doc;
+    bool isConn = wifiManager.isConnected();
+    doc["setup"]      = !isConn;
+    doc["apMode"]     = wifiManager.isAPMode();
+    doc["connected"]  = isConn;
+    doc["connecting"] = wifiManager.isConnecting();
+    doc["ssid"]       = wifiManager.getSSID();
+    doc["device"]     = settingsManager.get().deviceName;
+    doc["version"]    = PROJECT_VERSION;
 
     String r; serializeJson(doc, r);
     return sendJson(req, r);
@@ -209,7 +378,7 @@ esp_err_t WebServerManager::handleStatus(httpd_req_t *req)
 
 esp_err_t WebServerManager::handleDashboard(httpd_req_t *req)
 {
-    StaticJsonDocument<1024> doc;
+    StaticJsonDocument<2048> doc;
 
     float dist = statistics.getLastDistance();
     doc["distance"]       = (dist > 0) ? String(dist, 1) : String("--");
@@ -223,7 +392,7 @@ esp_err_t WebServerManager::handleDashboard(httpd_req_t *req)
     doc["tvEnforcedOff"]  = tvEnforcedOff;
 
     struct tm timeinfo;
-    if (getLocalTime(&timeinfo, 10))
+    if (getLocalTime(&timeinfo, 0))
     {
         char ts[9];
         sprintf(ts, "%02d:%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
@@ -234,7 +403,7 @@ esp_err_t WebServerManager::handleDashboard(httpd_req_t *req)
     JsonObject wifi = doc.createNestedObject("wifi");
     wifi["connected"] = wifiManager.isConnected();
     wifi["ssid"]      = wifiManager.getSSID();
-    wifi["ip"]        = wifiManager.getIP();
+    wifi["ip"]        = wifiManager.getIP().toString();
     wifi["rssi"]      = WiFi.RSSI();
 
     JsonObject stats = doc.createNestedObject("statistics");
@@ -324,11 +493,50 @@ esp_err_t WebServerManager::handleSettingsPost(httpd_req_t *req)
 
 esp_err_t WebServerManager::handleNetworkScan(httpd_req_t *req)
 {
-    StaticJsonDocument<1024> doc;
+    bool forceRefresh = false;
+    bool cachedOnly   = false;
+    char qbuf[32];
+    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK)
+    {
+        char val[8];
+        if (httpd_query_key_value(qbuf, "refresh", val, sizeof(val)) == ESP_OK)
+        {
+            forceRefresh = (strcmp(val, "1") == 0);
+        }
+        if (httpd_query_key_value(qbuf, "cached", val, sizeof(val)) == ESP_OK)
+        {
+            cachedOnly = (strcmp(val, "1") == 0);
+        }
+    }
+
+    StaticJsonDocument<1536> doc;
     JsonArray networks = doc.createNestedArray("networks");
-    int count = WiFi.scanNetworks();
-    for (int i = 0; i < count; i++) networks.add(WiFi.SSID(i));
-    WiFi.scanDelete();
+    bool scanning = false;
+
+    if (_sScanMutex && xSemaphoreTake(_sScanMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+    {
+        collectScanResultsLocked();
+
+        if (!cachedOnly &&
+            !_sScanInProgress &&
+            !wifiManager.isConnecting() &&
+            (forceRefresh || _sLastScanTime == 0 || (millis() - _sLastScanTime > 30000)))
+        {
+            if (WiFi.scanNetworks(true) == WIFI_SCAN_RUNNING)
+            {
+                _sScanInProgress = true;
+            }
+        }
+
+        for (size_t i = 0; i < _sCachedCount; i++)
+        {
+            networks.add(_sCachedNetworks[i]);
+        }
+        scanning = _sScanInProgress;
+        xSemaphoreGive(_sScanMutex);
+    }
+
+    doc["scanning"] = scanning;
 
     String r; serializeJson(doc, r);
     return sendJson(req, r);
@@ -341,19 +549,38 @@ esp_err_t WebServerManager::handleNetworkScan(httpd_req_t *req)
 esp_err_t WebServerManager::handleWifiPost(httpd_req_t *req)
 {
     String body = readBody(req);
-    StaticJsonDocument<256> json; deserializeJson(json, body);
+    StaticJsonDocument<256> json;
+    if (deserializeJson(json, body))
+    {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "{\"error\":\"Bad JSON\"}");
+        return ESP_FAIL;
+    }
 
-    settingsManager.setWiFi(json["ssid"] | "", json["password"] | "");
-    settingsManager.setDeviceName(json["device"] | "Smart Nanny");
+    String newSSID = json["ssid"] | "";
+    String newPass = json["password"] | "";
+
+    if (newSSID.length() == 0)
+    {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "{\"error\":\"SSID required\"}");
+        return ESP_FAIL;
+    }
+
+    settingsManager.setWiFi(newSSID, newPass);
+    if (json.containsKey("device"))
+    {
+        String dev = json["device"] | "";
+        if (dev.length() > 0) settingsManager.setDeviceName(dev);
+    }
     settingsManager.save();
 
     StaticJsonDocument<128> doc;
-    doc["success"] = true; doc["message"] = "WiFi Saved. Restarting...";
+    doc["success"] = true;
+    doc["message"] = "Wi-Fi Saved. Restarting...";
     String r; serializeJson(doc, r);
     sendJson(req, r);
 
     _sPendingRestart = true;
-    _sRestartTime    = millis() + 1000;
+    _sRestartTime    = millis() + 800;
     return ESP_OK;
 }
 
@@ -434,7 +661,7 @@ esp_err_t WebServerManager::handleWarningsReset(httpd_req_t *req)
 
 esp_err_t WebServerManager::handleIrTest(httpd_req_t *req)
 {
-    irController.powerToggle();
+    _sPendingIrTest.store(true);
     StaticJsonDocument<128> doc;
     doc["success"] = true; doc["message"] = "IR signal sent";
     String r; serializeJson(doc, r);
@@ -465,9 +692,10 @@ esp_err_t WebServerManager::handleSpeakerTest(httpd_req_t *req)
 esp_err_t WebServerManager::handleBuzzerTest(httpd_req_t *req)
 {
     Serial.println("[API] POST /api/buzzer/test");
+    _sBuzzerTesting.store(false);
     buzzerStart();
-    vTaskDelay(pdMS_TO_TICKS(1000)); // 1000ms beep (Don't exceed 2-3s or browser will drop connection!)
-    buzzerStop();
+    _sBuzzerStopTime = millis() + 1000;
+    _sBuzzerTesting.store(true);
 
     StaticJsonDocument<128> doc;
     doc["success"] = true;

@@ -958,6 +958,69 @@ button:active { transform: scale(0.96); }
   padding: 8px 12px;
 }
 
+/* =============================================
+   CONFIRMATION MODAL
+   ============================================= */
+
+.modal-overlay {
+  position: fixed; inset: 0;
+  background: rgba(4, 7, 14, 0.78);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  display: flex; align-items: center; justify-content: center;
+  padding: 20px;
+  z-index: 10000;
+}
+
+.modal-card {
+  background: var(--surface);
+  border: 1px solid var(--border-hi);
+  border-radius: 22px;
+  padding: 28px 24px;
+  width: 100%; max-width: 400px;
+  box-shadow: var(--shadow), var(--glow);
+  text-align: center;
+}
+
+.modal-icon {
+  width: 52px; height: 52px;
+  margin: 0 auto 16px;
+  border-radius: 14px;
+  background: rgba(251, 191, 36, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  color: var(--amber);
+  display: flex; align-items: center; justify-content: center;
+}
+.modal-icon svg { width: 26px; height: 26px; }
+
+.modal-card h2 {
+  font-size: 1.2rem; font-weight: 700;
+  color: var(--text);
+  margin-bottom: 10px;
+}
+
+.modal-desc {
+  color: var(--slate);
+  font-size: 0.9rem;
+  line-height: 1.5;
+  margin-bottom: 22px;
+  word-break: break-word;
+}
+
+.modal-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.modal-actions .btn-primary,
+.modal-actions .btn-secondary {
+  margin-top: 0;
+  flex: 1;
+}
+
+@media (max-width: 400px) {
+  .modal-actions { flex-direction: column-reverse; }
+}
+
 )rawliteral";
 
 #endif

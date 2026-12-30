@@ -15,6 +15,10 @@ private:
     uint16_t bits;
     uint8_t repeatCount;
 
+    void sendXiaomi20(uint32_t code,
+                      uint16_t freqKHz,
+                      uint16_t repeats);
+
 public:
     IRController(uint8_t pin);
 

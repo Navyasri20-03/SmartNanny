@@ -10,15 +10,24 @@ private:
 
     bool configured;
     bool connected;
+    bool apMode;
+    bool connecting;
+
+    unsigned long connectStartMs;
+    unsigned long lastReconnectAttemptMs;
 
     String ssid;
     String password;
+
+    void onConnectedSuccess(bool fetchTimezone);
 
 public:
 
     WiFiManagerESP();
 
     void begin();
+
+    void loop();
 
     void startSetupMode();
 
@@ -27,6 +36,10 @@ public:
     bool isConfigured();
 
     bool isConnected();
+
+    bool isAPMode();
+
+    bool isConnecting();
 
     void saveCredentials(String ssid,
                          String password);

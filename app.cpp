@@ -59,6 +59,7 @@ void resetWarnings()
 void Application::begin()
 {
     Serial.begin(115200);
+    delay(250);
 
     settingsManager.begin();
 
@@ -96,6 +97,8 @@ void Application::begin()
 
 void Application::update()
 {
+    wifiManager.loop();
+
     updateSensor();
 
     updateStateMachine();
